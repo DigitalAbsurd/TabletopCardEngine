@@ -229,6 +229,30 @@ For the implementer this means:
   decisions and you apply the label **after the last edit** to its title and body. Never label an
   issue you did not file in this run.
 
+### The runner's log and summary
+
+`run-next-task.ps1 -LogDir <path>` keeps a record of each run, and so does the environment variable
+`TCE_RUNNER_LOG_DIR` when the parameter is not given. With neither set, the runner writes nothing.
+The directory is created when it is missing, and the runner refuses one inside the checkout that git
+does not ignore (both `.log` and `.json` files), because it would make the working tree dirty. Logs
+are never rotated: the maintainer deletes old ones.
+
+For each run the runner writes two files named by the UTC start, `<yyyyMMddTHHmmssZ>.log` and
+`<same stamp>.json`, and prints the log path as the first and the last line of the run:
+
+- **The `.log`** is a `Start-Transcript` of the console, started before the preconditions and
+  stopped in a `finally`, so it also holds the `Fail ...` line a run stopped on. It records host
+  output, including the agent's, and what `Save-UnfinishedWork` and `Write-AgentFailureReport`
+  print. A native command that writes straight to the console, rather than into PowerShell's
+  output, is not in it.
+- **The `.json`** is written when the run ends, failed runs included, with what is known at that
+  point: `arguments` (the script's), `startCommit` (`main` at the start), `startedAt`, `endedAt`
+  (UTC), `exitCode`, and one entry in `tasks` per issue picked: `issue`, `model`, `sessionId` (or
+  null), `branch`, `prUrl` (null when none was opened), `outcome` (`merged`, `failed`,
+  `connection-lost` or `skipped`, the last for a task that was picked and never handed to the
+  agent) and `duration`. It holds nothing the runner does not print, and never the `env` values of
+  `agent.*.json`.
+
 When you work an issue by hand rather than through the runner, the live issue is the task, and none
 of this applies.
 

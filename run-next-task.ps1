@@ -104,6 +104,20 @@
     anyone else is skipped even if it carries -ReadyLabel. When omitted, the author is not
     checked, and the label alone (with the checks listed under .NOTES) decides.
 
+.PARAMETER LogDir
+    Optional. A directory that keeps a record of each run. When it is not given, the
+    environment variable TCE_RUNNER_LOG_DIR is read; when neither is set, nothing is written
+    and the script behaves as it always did. The directory is created when it is missing.
+    Each run writes "<UTC yyyyMMddTHHmmssZ>.log", the console output of the whole run
+    (Start-Transcript, started before the preconditions and stopped even when the run fails),
+    and, when the run ends, "<same stamp>.json": the script's arguments, the commit of main
+    the run started from, the start and end time (UTC), the exit code and one entry per task
+    (issue, model id, agent session id or null, branch, pull request URL, outcome - merged,
+    failed, connection-lost or skipped - and duration). The log path is the first and the last
+    line the run prints. Nothing is written that the run does not print anyway, and nothing is
+    rotated: delete old logs yourself. A directory inside the repository is refused unless git
+    ignores it, because it would make the working tree dirty.
+
 .PARAMETER AllowAgentVetting
     Opt-in, off by default, and never read from the agent settings file: it has to be typed
     for each run. It lets the prompt permit the agent to apply -ReadyLabel to a follow-up
@@ -174,11 +188,15 @@ param(
     [int]$MaxResumes = 3,
     [ValidateRange(1, 1440)]
     [int]$ConnectionWaitMinutes = 60,
-    [switch]$AllowAgentVetting
+    [switch]$AllowAgentVetting,
+    [string]$LogDir
 )
 
 $ErrorActionPreference = 'Stop'
 Set-Location -LiteralPath $PSScriptRoot
+
+$ExitCode = 1
+$runArguments = $PSBoundParameters
 
 # Runaway backstop for -TaskCount 0. Every iteration either closes an issue or exits, so
 # this should never be reached; it is here so a bug cannot turn into an unbounded loop.
@@ -195,7 +213,10 @@ $VettingRoles = @('admin', 'maintain', 'write', 'triage')
 $RoleByLogin = @{}
 
 function Fail([string]$Message) {
-    Write-Error $Message
+    # Continue, not the script's Stop: the message is printed (and so transcribed) here, and
+    # "exit" then ends the run through the finally block that writes the summary.
+    Write-Error $Message -ErrorAction Continue
+    $script:ExitCode = 1
     exit 1
 }
 
@@ -892,162 +913,296 @@ function Get-UnpushedTaskBranches([int]$IssueNumber, [string]$BranchPrefix) {
     }
 }
 
-# --- Preconditions ------------------------------------------------------------
 
-$agentSettings = Import-AgentSettings -AgentName $Agent -Root $PSScriptRoot
+# --- Run log ------------------------------------------------------------------
 
-if ($Model -ne 'Auto' -and -not $agentSettings.Models.ContainsKey($Model)) {
-    $known = (($agentSettings.Models.Keys | Sort-Object) -join ', ')
-    Fail "-Model '$Model' is not a model of agent '$Agent'. Use Auto or one of: $known."
+# Where this run's log and summary go, or $null for no record at all.
+function Resolve-LogDirectory([string]$Requested) {
+    if ([string]::IsNullOrWhiteSpace($Requested)) {
+        $Requested = $env:TCE_RUNNER_LOG_DIR
+    }
+    if ([string]::IsNullOrWhiteSpace($Requested)) {
+        return $null
+    }
+
+    $full = [IO.Path]::GetFullPath($Requested, (Get-Location).ProviderPath)
+    $root = [IO.Path]::GetFullPath($PSScriptRoot).TrimEnd('/', '\')
+    $comparison = if ($IsWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    $inside = $full.Equals($root, $comparison) -or
+        $full.StartsWith($root + [IO.Path]::DirectorySeparatorChar, $comparison) -or
+        $full.StartsWith($root + [IO.Path]::AltDirectorySeparatorChar, $comparison)
+    if ($inside) {
+        # A log the tree does not ignore would be an untracked file: the clean-tree check
+        # of this very script (and of the next run) would stop on it.
+        # Both files of a run must be ignored: a rule such as "*.log" covers only one of them.
+        $unignored = @('probe.log', 'probe.json') | Where-Object {
+            git check-ignore --quiet -- (Join-Path -Path $full -ChildPath $_)
+            $LASTEXITCODE -ne 0
+        }
+        if ($unignored) {
+            Fail "The log directory '$full' is inside the repository and git does not ignore it, so it would make the working tree dirty. Choose a directory outside the checkout, or add it to .gitignore."
+        }
+    }
+
+    New-Item -ItemType Directory -Path $full -Force | Out-Null
+    return $full
 }
 
-foreach ($tool in @('gh', 'git', 'dotnet', $agentSettings.Command)) {
-    if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
-        Fail "Required tool '$tool' was not found on PATH."
+$logDirectory = Resolve-LogDirectory -Requested $LogDir
+$runStartedAt = [DateTime]::UtcNow
+$logBase = $null
+$logPath = $null
+if ($logDirectory) {
+    $logBase = Join-Path -Path $logDirectory -ChildPath $runStartedAt.ToString('yyyyMMdd\THHmmss\Z')
+    $logPath = "$logBase.log"
+    Start-Transcript -LiteralPath $logPath -Force | Out-Null
+    Write-Host "Log: $logPath"
+}
+
+# One entry per task, written to the summary. $currentTask is the one in progress.
+$taskRecords = [Collections.Generic.List[object]]::new()
+$currentTask = $null
+$startCommit = $null
+$runCompleted = $false
+
+function New-TaskRecord([int]$IssueNumber, [string]$ModelId) {
+    $record = [ordered]@{
+        issue     = $IssueNumber
+        model     = $ModelId
+        sessionId = $null
+        branch    = $null
+        prUrl     = $null
+        outcome   = 'failed'
+        duration  = $null
     }
+    $taskRecords.Add($record)
+    return $record
+}
+
+# Best effort: the branch and pull request the agent used, read from GitHub after the run.
+# It never stops the run, and a lookup that fails leaves the fields null.
+function Add-TaskResultFacts($Record, [string]$BranchPrefix) {
+    try {
+        $pattern = "^[^/]+/$([regex]::Escape($BranchPrefix))$($Record.issue)-"
+        $prs = @((gh pr list -R $Repo --state all --limit 100 --json number,headRefName,url) | ConvertFrom-Json |
+                Where-Object { $_.headRefName -match $pattern } | Sort-Object { [int]$_.number })
+        if ($prs.Count -gt 0) {
+            $Record.prUrl = [string]$prs[-1].url
+            $Record.branch = [string]$prs[-1].headRefName
+        } else {
+            $Record.branch = @(Get-PushedTaskBranches -IssueNumber $Record.issue -BranchPrefix $BranchPrefix) | Select-Object -First 1
+        }
+    } catch {
+        Write-Host "Could not read the pull request of issue #$($Record.issue) for the run summary: $($_.Exception.Message)"
+    }
+}
+
+function Write-RunSummary {
+    $summary = [ordered]@{
+        arguments = $runArguments
+        startCommit = $startCommit
+        startedAt = $runStartedAt.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        endedAt = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+        exitCode = $ExitCode
+        tasks = @($taskRecords)
+    }
+    $json = $summary | ConvertTo-Json -Depth 6
+    [IO.File]::WriteAllText("$logBase.json", $json + "`n", [Text.UTF8Encoding]::new($false))
 }
 
 try {
-    gh auth status --hostname github.com | Out-Null
-} catch {
-    Fail 'gh CLI is not authenticated against github.com (run "gh auth login").'
-}
+    # --- Preconditions ------------------------------------------------------------
 
-$dirty = git status --porcelain
-if ($dirty) {
-    Fail 'Working tree is not clean. Commit, stash or discard local changes before running this script.'
-}
+    $agentSettings = Import-AgentSettings -AgentName $Agent -Root $PSScriptRoot
 
-Sync-Main
-
-$unlimited = ($TaskCount -eq 0)
-$maxTasks = if ($unlimited) { $UnlimitedTaskCap } else { $TaskCount }
-
-Write-Host "Agent: $($agentSettings.Name) ($($agentSettings.Command)). Scope: $(Get-Scope). Model: $Model."
-$authorsShown = if ($TrustedAuthors.Count -gt 0) { $TrustedAuthors -join ', ' } else { 'any' }
-Write-Host "Vetting: label '$ReadyLabel', applied by triage or higher, no edit since. Authors: $authorsShown. Agent vetting: $(if ($AllowAgentVetting) { 'on' } else { 'off' })."
-
-# --- Main loop ----------------------------------------------------------------
-
-$completed = 0
-$runClock = [Diagnostics.Stopwatch]::StartNew()
-
-for ($taskIndex = 1; $taskIndex -le $maxTasks; $taskIndex++) {
-    if ($unlimited) {
-        Write-Host "=== Task $taskIndex (running until no ready issue is left) ==="
-    } else {
-        Write-Host "=== Task $taskIndex of $TaskCount ==="
+    if ($Model -ne 'Auto' -and -not $agentSettings.Models.ContainsKey($Model)) {
+        $known = (($agentSettings.Models.Keys | Sort-Object) -join ', ')
+        Fail "-Model '$Model' is not a model of agent '$Agent'. Use Auto or one of: $known."
     }
 
-    Assert-NoInFlightAutomatedPr
-
-    $readyIssue = Get-ReadyIssue
-    if (-not $readyIssue) {
-        Write-Host "No ready issue found in $(Get-Scope)."
-        break
-    }
-
-    $issueNumber = [int]$readyIssue.number
-    $modelId = Resolve-ModelId -Issue $readyIssue -Settings $agentSettings
-
-    $branchPrefix = Get-BranchPrefix -Issue $readyIssue
-
-    Write-Host "Next ready issue: #$issueNumber - $($readyIssue.title). Branch: '<type>/$branchPrefix$issueNumber-...'"
-
-    $unpushedBranches = @(Get-UnpushedTaskBranches -IssueNumber $issueNumber -BranchPrefix $branchPrefix)
-    if ($unpushedBranches.Count -gt 0) {
-        foreach ($branch in $unpushedBranches) {
-            Write-Host "  Local branch '$($branch.Name)' has $($branch.Ahead) commit(s) beyond '$($branch.Base)'."
+    foreach ($tool in @('gh', 'git', 'dotnet', $agentSettings.Command)) {
+        if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
+            Fail "Required tool '$tool' was not found on PATH."
         }
-        Fail "Issue #$issueNumber has local work no remote branch holds, which the agent would not see. Push it (git push -u origin <branch>) so this attempt continues on it, delete it if it is not wanted, or leave the issue out of the run with -Issue. Not starting the task."
     }
 
-    $pushedBranches = @(Get-PushedTaskBranches -IssueNumber $issueNumber -BranchPrefix $branchPrefix)
-    if ($pushedBranches.Count -gt 0) {
-        Write-Host "An earlier attempt pushed '$($pushedBranches[0])': the agent continues on it."
-    }
-
-    $taskFile = Write-TaskFile -Issue $readyIssue
-    $prompt = New-TaskPrompt -IssueNumber $issueNumber -BranchPrefix $branchPrefix -ContextFiles $agentSettings.ContextFiles -TaskFile $taskFile -IssueMilestone $readyIssue.milestone -PushedBranches $pushedBranches
-
-    $taskStartedAt = Get-Date
-    $taskClock = [Diagnostics.Stopwatch]::StartNew()
-    Write-Host "Handing issue #$issueNumber to $($agentSettings.Command) ($modelId), task text in $taskFile..."
-    # The settings file is expected to run the agent non-interactively and without
-    # permission prompts: with no human review step, every command (git push,
-    # gh pr create, gh pr merge) must run without approval that will never come.
-    $stashBefore = Get-StashIds
-    $sessionId = if ($agentSettings.UsesSessionId) { [guid]::NewGuid().ToString() } else { $null }
-    if ($sessionId) {
-        Write-Host "Agent session id: $sessionId."
-    }
     try {
-        $run = Invoke-Agent -Settings $agentSettings -Prompt $prompt -ModelId $modelId -SessionId $sessionId
-
-        # Resumed before anything is saved or synced, so the session finds the tree as it left it.
-        $resumes = 0
-        while (Test-ConnectionFailure -Settings $agentSettings -ExitCode $run.ExitCode -Output $run.Output) {
-            if ($agentSettings.ResumeArgs.Count -eq 0 -or $resumes -ge $MaxResumes) {
-                Write-Host "The agent lost its connection to the model's API; it is not resumed ($resumes of $MaxResumes resumes used, resumeArgs $(if ($agentSettings.ResumeArgs.Count -gt 0) { 'set' } else { 'not set' }))."
-                break
-            }
-            Write-Host "The agent lost its connection to the model's API. Waiting up to $ConnectionWaitMinutes min for the network..."
-            if (-not (Wait-ForConnection -ProbeUrl $agentSettings.ConnectivityProbeUrl -Minutes $ConnectionWaitMinutes)) {
-                Write-Host "The network did not come back within $ConnectionWaitMinutes min."
-                break
-            }
-            $resumes++
-            Write-Host "Resuming session $sessionId on issue #$issueNumber (resume $resumes of $MaxResumes)..."
-            $run = Invoke-Agent -Settings $agentSettings -Prompt (New-ResumePrompt -IssueNumber $issueNumber) -ModelId $modelId -SessionId $sessionId -Resume
-        }
-        $agentExitCode = $run.ExitCode
-    } finally {
-        Remove-Item -LiteralPath $taskFile -ErrorAction SilentlyContinue
+        gh auth status --hostname github.com | Out-Null
+    } catch {
+        Fail 'gh CLI is not authenticated against github.com (run "gh auth login").'
     }
 
-    Write-NewStashReport -Before $stashBefore
-    Save-UnfinishedWork -IssueNumber $issueNumber -BranchPrefix $branchPrefix
-    Sync-Main
-    Remove-SettledTaskBranch -IssueNumber $issueNumber -BranchPrefix $branchPrefix
-
-    # Printed before any of the checks below can stop the run, so a failed task is timed too.
-    Write-Host "Task on issue #$issueNumber took $(Format-Duration $taskClock.Elapsed)."
-
-    if ($agentExitCode -ne 0) {
-        Write-AgentFailureReport -IssueNumber $issueNumber -BranchPrefix $branchPrefix -StartedAt $taskStartedAt -SessionId $sessionId
-        Fail "$($agentSettings.Command) exited with code $agentExitCode while working on issue #$issueNumber. Not continuing to further tasks."
-    }
-
-    # The agent works in this checkout, so anything it leaves behind (a publish folder, a
-    # scratch file) would otherwise surface only as the startup check failing on the next run.
     $dirty = git status --porcelain
     if ($dirty) {
-        $shown = ($dirty | Select-Object -First 10) -join [Environment]::NewLine
-        Fail "Task on issue #$issueNumber left the working tree dirty:$([Environment]::NewLine)$shown$([Environment]::NewLine)Not continuing to further tasks."
+        Fail 'Working tree is not clean. Commit, stash or discard local changes before running this script.'
     }
 
-    $issueAfter = (gh issue view $issueNumber -R $Repo --json state) | ConvertFrom-Json
-    $stillOpenPr = Get-InFlightAutomatedPrs
+    Sync-Main
+    $startCommit = [string](git rev-parse main)
 
-    if ($issueAfter.state -ne 'CLOSED' -or $stillOpenPr) {
-        Write-Host "Issue #$issueNumber state after the run: $($issueAfter.state)."
-        if ($stillOpenPr) {
-            foreach ($pr in $stillOpenPr) {
-                Write-Host "  Left-over open PR: #$($pr.number) $($pr.url)"
+    $unlimited = ($TaskCount -eq 0)
+    $maxTasks = if ($unlimited) { $UnlimitedTaskCap } else { $TaskCount }
+
+    Write-Host "Agent: $($agentSettings.Name) ($($agentSettings.Command)). Scope: $(Get-Scope). Model: $Model."
+    $authorsShown = if ($TrustedAuthors.Count -gt 0) { $TrustedAuthors -join ', ' } else { 'any' }
+    Write-Host "Vetting: label '$ReadyLabel', applied by triage or higher, no edit since. Authors: $authorsShown. Agent vetting: $(if ($AllowAgentVetting) { 'on' } else { 'off' })."
+
+    # --- Main loop ----------------------------------------------------------------
+
+    $completed = 0
+    $runClock = [Diagnostics.Stopwatch]::StartNew()
+
+    for ($taskIndex = 1; $taskIndex -le $maxTasks; $taskIndex++) {
+        if ($unlimited) {
+            Write-Host "=== Task $taskIndex (running until no ready issue is left) ==="
+        } else {
+            Write-Host "=== Task $taskIndex of $TaskCount ==="
+        }
+
+        Assert-NoInFlightAutomatedPr
+
+        $readyIssue = Get-ReadyIssue
+        if (-not $readyIssue) {
+            Write-Host "No ready issue found in $(Get-Scope)."
+            break
+        }
+
+        $issueNumber = [int]$readyIssue.number
+        $modelId = Resolve-ModelId -Issue $readyIssue -Settings $agentSettings
+        $currentTask = New-TaskRecord -IssueNumber $issueNumber -ModelId $modelId
+        $taskClock = [Diagnostics.Stopwatch]::StartNew()
+        $currentTask.outcome = 'skipped'
+
+        $branchPrefix = Get-BranchPrefix -Issue $readyIssue
+
+        Write-Host "Next ready issue: #$issueNumber - $($readyIssue.title). Branch: '<type>/$branchPrefix$issueNumber-...'"
+
+        $unpushedBranches = @(Get-UnpushedTaskBranches -IssueNumber $issueNumber -BranchPrefix $branchPrefix)
+        if ($unpushedBranches.Count -gt 0) {
+            foreach ($branch in $unpushedBranches) {
+                Write-Host "  Local branch '$($branch.Name)' has $($branch.Ahead) commit(s) beyond '$($branch.Base)'."
             }
+            Fail "Issue #$issueNumber has local work no remote branch holds, which the agent would not see. Push it (git push -u origin <branch>) so this attempt continues on it, delete it if it is not wanted, or leave the issue out of the run with -Issue. Not starting the task."
         }
-        if ($issueAfter.state -ne 'CLOSED') {
-            Write-UnfinishedTaskReport -IssueNumber $issueNumber -BranchPrefix $branchPrefix -StartedAt $taskStartedAt
+
+        $pushedBranches = @(Get-PushedTaskBranches -IssueNumber $issueNumber -BranchPrefix $branchPrefix)
+        if ($pushedBranches.Count -gt 0) {
+            Write-Host "An earlier attempt pushed '$($pushedBranches[0])': the agent continues on it."
         }
-        Fail "Task on issue #$issueNumber did not complete cleanly (issue not closed and/or a PR was left open). Not continuing to further tasks."
+
+        $taskFile = Write-TaskFile -Issue $readyIssue
+        $prompt = New-TaskPrompt -IssueNumber $issueNumber -BranchPrefix $branchPrefix -ContextFiles $agentSettings.ContextFiles -TaskFile $taskFile -IssueMilestone $readyIssue.milestone -PushedBranches $pushedBranches
+
+        $taskStartedAt = Get-Date
+        $currentTask.outcome = 'failed'
+        Write-Host "Handing issue #$issueNumber to $($agentSettings.Command) ($modelId), task text in $taskFile..."
+        # The settings file is expected to run the agent non-interactively and without
+        # permission prompts: with no human review step, every command (git push,
+        # gh pr create, gh pr merge) must run without approval that will never come.
+        $stashBefore = Get-StashIds
+        $sessionId = if ($agentSettings.UsesSessionId) { [guid]::NewGuid().ToString() } else { $null }
+        if ($sessionId) {
+            Write-Host "Agent session id: $sessionId."
+            $currentTask.sessionId = $sessionId
+        }
+        try {
+            $run = Invoke-Agent -Settings $agentSettings -Prompt $prompt -ModelId $modelId -SessionId $sessionId
+
+            # Resumed before anything is saved or synced, so the session finds the tree as it left it.
+            $resumes = 0
+            while (Test-ConnectionFailure -Settings $agentSettings -ExitCode $run.ExitCode -Output $run.Output) {
+                if ($agentSettings.ResumeArgs.Count -eq 0 -or $resumes -ge $MaxResumes) {
+                    Write-Host "The agent lost its connection to the model's API; it is not resumed ($resumes of $MaxResumes resumes used, resumeArgs $(if ($agentSettings.ResumeArgs.Count -gt 0) { 'set' } else { 'not set' }))."
+                    break
+                }
+                Write-Host "The agent lost its connection to the model's API. Waiting up to $ConnectionWaitMinutes min for the network..."
+                if (-not (Wait-ForConnection -ProbeUrl $agentSettings.ConnectivityProbeUrl -Minutes $ConnectionWaitMinutes)) {
+                    Write-Host "The network did not come back within $ConnectionWaitMinutes min."
+                    break
+                }
+                $resumes++
+                Write-Host "Resuming session $sessionId on issue #$issueNumber (resume $resumes of $MaxResumes)..."
+                $run = Invoke-Agent -Settings $agentSettings -Prompt (New-ResumePrompt -IssueNumber $issueNumber) -ModelId $modelId -SessionId $sessionId -Resume
+            }
+            $agentExitCode = $run.ExitCode
+        if (Test-ConnectionFailure -Settings $agentSettings -ExitCode $agentExitCode -Output $run.Output) {
+            $currentTask.outcome = 'connection-lost'
+        }
+        } finally {
+            Remove-Item -LiteralPath $taskFile -ErrorAction SilentlyContinue
+        }
+
+        Write-NewStashReport -Before $stashBefore
+        Save-UnfinishedWork -IssueNumber $issueNumber -BranchPrefix $branchPrefix
+        Sync-Main
+        Remove-SettledTaskBranch -IssueNumber $issueNumber -BranchPrefix $branchPrefix
+
+        # Printed before any of the checks below can stop the run, so a failed task is timed too.
+        Write-Host "Task on issue #$issueNumber took $(Format-Duration $taskClock.Elapsed)."
+        Add-TaskResultFacts -Record $currentTask -BranchPrefix $branchPrefix
+
+        if ($agentExitCode -ne 0) {
+            Write-AgentFailureReport -IssueNumber $issueNumber -BranchPrefix $branchPrefix -StartedAt $taskStartedAt -SessionId $sessionId
+            Fail "$($agentSettings.Command) exited with code $agentExitCode while working on issue #$issueNumber. Not continuing to further tasks."
+        }
+
+        # The agent works in this checkout, so anything it leaves behind (a publish folder, a
+        # scratch file) would otherwise surface only as the startup check failing on the next run.
+        $dirty = git status --porcelain
+        if ($dirty) {
+            $shown = ($dirty | Select-Object -First 10) -join [Environment]::NewLine
+            Fail "Task on issue #$issueNumber left the working tree dirty:$([Environment]::NewLine)$shown$([Environment]::NewLine)Not continuing to further tasks."
+        }
+
+        $issueAfter = (gh issue view $issueNumber -R $Repo --json state) | ConvertFrom-Json
+        $stillOpenPr = Get-InFlightAutomatedPrs
+
+        if ($issueAfter.state -ne 'CLOSED' -or $stillOpenPr) {
+            Write-Host "Issue #$issueNumber state after the run: $($issueAfter.state)."
+            if ($stillOpenPr) {
+                foreach ($pr in $stillOpenPr) {
+                    Write-Host "  Left-over open PR: #$($pr.number) $($pr.url)"
+                }
+            }
+            if ($issueAfter.state -ne 'CLOSED') {
+                Write-UnfinishedTaskReport -IssueNumber $issueNumber -BranchPrefix $branchPrefix -StartedAt $taskStartedAt
+            }
+            Fail "Task on issue #$issueNumber did not complete cleanly (issue not closed and/or a PR was left open). Not continuing to further tasks."
+        }
+
+        Write-Host "Issue #$issueNumber closed via merged PR."
+        $currentTask.outcome = 'merged'
+        $currentTask.duration = Format-Duration $taskClock.Elapsed
+        $currentTask = $null
+        $completed++
     }
 
-    Write-Host "Issue #$issueNumber closed via merged PR."
-    $completed++
-}
+    if ($unlimited -and $completed -eq $UnlimitedTaskCap) {
+        Write-Host "Stopped at the $UnlimitedTaskCap-task safety cap with issues still ready. Run again to continue."
+    }
 
-if ($unlimited -and $completed -eq $UnlimitedTaskCap) {
-    Write-Host "Stopped at the $UnlimitedTaskCap-task safety cap with issues still ready. Run again to continue."
+    Write-Host "Done: completed $completed task(s) in $(Format-Duration $runClock.Elapsed)."
+    $runCompleted = $true
+    $ExitCode = 0
 }
-
-Write-Host "Done: completed $completed task(s) in $(Format-Duration $runClock.Elapsed)."
+catch {
+    # An error nothing handled (the script stops on every error): say so before it ends the run,
+    # so the log holds it.
+    Write-Host ($_ | Out-String)
+    $ExitCode = 1
+    exit 1
+}
+finally {
+    if ($currentTask) {
+        $currentTask.duration = Format-Duration $taskClock.Elapsed
+    }
+    if ($logDirectory) {
+        try {
+            Write-RunSummary
+        } catch {
+            Write-Host "Could not write the run summary: $($_.Exception.Message)"
+        }
+        Write-Host "Log: $logPath"
+        Stop-Transcript | Out-Null
+    }
+}
