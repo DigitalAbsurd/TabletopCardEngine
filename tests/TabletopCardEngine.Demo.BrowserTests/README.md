@@ -105,10 +105,23 @@ TCE_TEST_BROWSER_GATE=1 dotnet test tests/TabletopCardEngine.Demo.BrowserTests
 
 On Windows PowerShell, `$env:TCE_TEST_BROWSER_GATE = "1"` sets the variable.
 
-A run takes about **twenty to thirty minutes**: roughly one minute to `dotnet publish -c Release` the
-demo (the `wasm-tools` workload is required) and the rest for the browser checks, plus the browser
-download on a cold machine. The number of checks is not written down here, because most changes to
-the demo add some; list them with:
+A run takes about **eight minutes**: roughly one minute to `dotnet publish -c Release` the demo (the
+`wasm-tools` workload is required) and the rest for the browser checks, plus the browser download on
+a cold machine. The checks run four at a time (`[assembly: Parallelize(Workers = 4, ...)]` in
+`MSTestSettings.cs`), each in a browser context of its own on the one browser and file host the
+fixture starts; one after another they took about twenty-five minutes. Four was the fastest stable
+count on a 16-core machine (eight lost a case to load) and also passes on four cores, the release
+runner's. To change it for one run, pass MSTest's own settings rather than editing the attribute:
+
+```bash
+cat > /tmp/workers.runsettings <<'XML'
+<RunSettings><MSTest><Parallelize><Workers>2</Workers><Scope>MethodLevel</Scope></Parallelize></MSTest></RunSettings>
+XML
+TCE_TEST_BROWSER_GATE=1 dotnet run --project tests/TabletopCardEngine.Demo.BrowserTests -- --settings /tmp/workers.runsettings
+```
+
+`<Workers>1</Workers>` runs the checks one after another again. The number of checks is not written
+down here, because most changes to the demo add some; list them with:
 
 ```bash
 dotnet run --project tests/TabletopCardEngine.Demo.BrowserTests -- --list-tests
