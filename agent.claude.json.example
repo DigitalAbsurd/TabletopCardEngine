@@ -1,6 +1,6 @@
 {
   "name": "Claude Code",
-  "description": "Settings for run-next-task.ps1. Copy this file to agent.claude.json (agent.*.json is git-ignored) and adjust it. Run the script with -Agent <name> to pick agent.<name>.json. WARNING: these args run the agent with bypassPermissions, and the runner then lets it push to and merge into main with no human review. Run it only in an isolated environment (a VM, a container or a throwaway checkout), against a repository you own. The runner only picks issues a maintainer vetted with the agent-ready label; see 'Vetting' in the .NOTES of run-next-task.ps1.",
+  "description": "Settings for run-next-task.ps1. Copy this file to agent.claude.json (agent.*.json is git-ignored) and adjust it. Run the script with -Agent <name> to pick agent.<name>.json. WARNING: these args run the agent with bypassPermissions, and the runner then lets it push to and merge into main with no human review. Run it only in an isolated environment (a VM, a container or a throwaway checkout), against a repository you own. The runner only picks issues a maintainer vetted with the agent-ready label; see 'Vetting' in the .NOTES of run-next-task.ps1. The env map raises the Claude Code shell call's limit from 10 to 60 minutes, so a long gate run in the foreground is not moved to the background.",
   "command": "claude",
   "args": [
     "-p",
@@ -40,7 +40,10 @@
   "contextFiles": [
     "AGENTS.md"
   ],
-  "env": {},
+  "env": {
+    "BASH_MAX_TIMEOUT_MS": "3600000",
+    "BASH_DEFAULT_TIMEOUT_MS": "1800000"
+  },
   "connectionErrorPattern": "^API Error: (Can't reach the API server|Connection error|Connection refused|Request timed out|5\\d\\d\\b|Repeated 529|.*\\b(ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN)\\b)",
   "connectivityProbeUrl": "https://api.anthropic.com"
 }

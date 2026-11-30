@@ -77,18 +77,25 @@ reported as skipped and the run is green having checked nothing; that is not a r
 run only when it cannot be done here (the browser will not install, say), and say so in the pull
 request. The release workflow runs the gate once more on a release tag.
 
-The gate takes about 10 to 15 minutes, and `dotnet test` about 3, longer than an agent's default 2-minute
-shell timeout. Run them in the foreground with a timeout long enough to finish. The gate usually runs
-past the 10-minute limit of a Claude Code shell call, so being moved to the background at that limit is
-the normal case, not something to report. If a run is moved to the background, wait for its summary line before committing, opening the pull request or
-merging. A run without a summary line has not passed. Do not pipe the gate through `tail`, `sort` or
-anything else that writes only once its input ends: a run moved to the background then leaves an
-empty output file until it finishes, and on issue #783 the agent polled that empty file for twenty
-minutes while the gate was already reporting failed tests. Send the whole output to the file and
+The gate takes about 10 to 20 minutes, and `dotnet test` about 3, longer than an agent's default 2-minute
+shell timeout and, for the gate, longer than the 10-minute limit of a Claude Code shell call. Start the
+browser gate, and `dotnet test` when it may exceed the shell call's limit, as an **explicit background
+run** from the start (Claude Code's `run_in_background`, or the equivalent of another agent), with the
+whole output sent to a file. Wait for the summary line by reading that file as it grows, with polls that
+each end well within the shell call's limit. A command that was moved to the background at its timeout
+may be stopped before it finishes (Claude Code stops it after 10 more minutes), so a run that was moved
+has not passed until its summary line is there. A run without a summary line has not passed. Do not pipe
+the gate through `tail`, `sort` or anything else that writes only once its input ends: a backgrounded run
+then leaves an empty output file until it finishes, and on issue #783 the agent polled that empty file for
+twenty minutes while the gate was already reporting failed tests. Send the whole output to the file and
 read it (`grep "error test failed"` on it) as it grows. Never stop a run you think is stuck by
 filtering processes on a name or a command line (`Get-Process | Where-Object { $_.CommandLine -like
 "*BrowserTests*" } | Stop-Process`): the agent's own command line carries its prompt, so the filter
 matches the agent too, and the run on issue #587 ended that way with exit code -1.
+
+**Run the gates one at a time in one working tree.** `build`, `format`, `test`, `pack` and the browser
+gate share `bin/` and `obj/`; started together they compete for the build output (on issue #828 `pack`
+took 9 minutes next to `dotnet test` and was then run again in 3 seconds).
 
 **Provider tests.** A task that touches `src/TabletopCardEngine/Holdem/Data/`, a relational provider package
 (`TabletopCardEngine.Sqlite`, `.PostgreSql`, `.SqlServer`), `tests/TabletopCardEngine.Tests/Persistence/`,
