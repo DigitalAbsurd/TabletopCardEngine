@@ -50,11 +50,13 @@ git tag -d vX.Y.Z
 git tag -s vX.Y.Z -m "vX.Y.Z"
 ```
 
-To sign with the backup key, pass the key ID as `user.signingkey`:
+To sign with the backup key, pass the path to its public key file as `user.signingkey`:
 
 ```bash
-git -c user.signingkey=<keyid> tag -s vX.Y.Z -m "vX.Y.Z"
+git -c user.signingkey=~/.ssh/id_tce_release_backup.pub tag -s vX.Y.Z -m "vX.Y.Z"
 ```
+
+With `gpg.format=ssh`, `user.signingkey` is a path to a key file, not a key ID. A fingerprint (`SHA256:...`) fails with `Couldn't load public key`, and a literal `key::sk-ssh-ed25519 ...` makes `ssh-keygen` look for the key in an SSH agent, which fails with `Couldn't get agent socket` when no agent runs. The key handle file `~/.ssh/id_tce_release_backup` (no extension) must sit next to the `.pub` file: `ssh-keygen` reads it to find the credential on the YubiKey, so keep a copy of it with the backup YubiKey.
 
 A failed tag verification in CI (the tag is unsigned, lightweight, or signed by a key not in `.github/allowed_signers`) is fatal and not overridable. The fix is a new signed tag for the next version, never a re-signed or moved tag.
 

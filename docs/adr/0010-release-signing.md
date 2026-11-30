@@ -87,8 +87,10 @@ tag is never moved or re-signed either.
   script and wires it into every release stage. Later issues add the immutability and build
   provenance features.
 - **The release tag command changes.** Tags must be signed: `git tag -s vX.Y.Z -m "vX.Y.Z"`. The
-  maintainer can sign with a backup key via `git -c user.signingkey=<keyid> tag -s vX.Y.Z -m
-  "vX.Y.Z"`.
+  maintainer can sign with the backup key via `git -c
+  user.signingkey=~/.ssh/id_tce_release_backup.pub tag -s vX.Y.Z -m "vX.Y.Z"`: with SSH signing,
+  `user.signingkey` is the path to a key file, not a key ID (corrected 2026-11-30; the first
+  version of this record wrote `<keyid>`, which fails).
 - **A failed verification is not recoverable.** If a tag is unsigned, lightweight, or signed by a
   key not listed in `.github/allowed_signers` on `main`, the release stages fail. The fix is a new
   signed tag for the next version, never a moved or re-signed tag.
