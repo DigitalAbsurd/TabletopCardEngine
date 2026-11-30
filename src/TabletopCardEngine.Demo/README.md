@@ -84,8 +84,10 @@ Once running, open the demo in your browser at `http://localhost:5170` (HTTP pro
 After you are done, stop the development server by pressing `Ctrl+C` in the terminal where it is running. Verify no process is listening on ports 5170 or 7226 with:
 
 ```powershell
-Get-NetTCPConnection -LocalPort 5170,7226 -State Listen -ErrorAction SilentlyContinue |
-    Select-Object LocalPort, OwningProcess
+5170, 7226 | Where-Object {
+    $c = [Net.Sockets.TcpClient]::new()
+    try { $c.ConnectAsync('127.0.0.1', $_).Wait(500) } catch { $false } finally { $c.Dispose() }
+}
 ```
 
 An empty result means the ports are free and the server has stopped.
