@@ -19,6 +19,8 @@ over; the issue names them.
 Four commands, from the repository root. All four must be green before anything is committed,
 and green again before anything is merged.
 
+**Where the gates run.** The reference environment is Linux, the same as CI: Ubuntu 24.04 with the .NET SDK of `global.json`, the `wasm-tools` workload, Playwright Chromium with its system dependencies, and Docker for the provider and documentation gates. A Linux container on a Windows host counts, as does WSL. A gate run on Windows is still worth running, but it is not the evidence: when a pull request quotes a Windows run, it says so, and the maintainer re-runs the gate on Linux before the release.
+
 ```
 dotnet build
 dotnet format TabletopCardEngine.sln --verify-no-changes

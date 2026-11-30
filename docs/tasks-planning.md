@@ -37,7 +37,7 @@ only when a release tag is pushed (`release-process.md`). Every check and gate i
 [docs/task-run.md](task-run.md#gates) runs **locally, before the push**: build, tests,
 `dotnet format --verify-no-changes`, the pack and public API baseline check, the Playwright
 browser gate (`TCE_TEST_BROWSER_GATE=1`), the provider matrix (`TCE_TEST_CONTAINERS=1`,
-needs Docker), and the documentation site build (needs Docker). The evidence for a gate is the local run, quoted in the pull request. The
+needs Docker), and the documentation site build (needs Docker). The evidence for a gate is the local run, quoted in the pull request. That run is on Linux (see 'Where the gates run' in docs/task-run.md). The
 `browser-gate-local` label is retired. Do not add a `pull_request` or `push` trigger without being
 told to. The workflows are `Release` (`release.yml`, the only one a pushed `v*` tag triggers) and the four it calls,
 each of which can also be run by hand for an existing tag (`workflow_dispatch` with a `tag` input, see
