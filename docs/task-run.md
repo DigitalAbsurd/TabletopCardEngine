@@ -128,13 +128,16 @@ The first must end with `Documentation built`, the second must print nothing. Sa
 confirm nothing is left listening:
 
 ```powershell
-Get-NetTCPConnection -LocalPort 5170,7226 -State Listen -ErrorAction SilentlyContinue |
-    Select-Object LocalPort, OwningProcess
+5170, 7226 | Where-Object {
+    $c = [Net.Sockets.TcpClient]::new()
+    try { $c.ConnectAsync('127.0.0.1', $_).Wait(500) } catch { $false } finally { $c.Dispose() }
+}
 ```
 
 An empty result means the ports are free. A run is not finished while a listener is still up.
 The container host, `src/TabletopCardEngine.Server`, listens on port 5298 under `dotnet run`, so a
-step that starts it checks that port the same way: `-LocalPort 5298`.
+step that starts it checks that port the same way, with `5298` in place of `5170, 7226`.
+The probe prints every port that still accepts a connection. It does not name the owning process, on purpose: stop only a process you started yourself, by the process id it reported when it started.
 
 ## What "done" means
 
