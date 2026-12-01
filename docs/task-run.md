@@ -77,7 +77,7 @@ reported as skipped and the run is green having checked nothing; that is not a r
 run only when it cannot be done here (the browser will not install, say), and say so in the pull
 request. The release workflow runs the gate once more on a release tag.
 
-The gate takes about 8 minutes (it runs four test cases at a time), and `dotnet test` about 3, longer than an agent's default 2-minute
+The gate takes about 8 minutes (it runs four test cases at a time), and `dotnet test` about 10 (nothing else running), longer than an agent's default 2-minute
 shell timeout and, for the gate, too close to the 10-minute limit of a Claude Code shell call to risk. Start the
 browser gate, and `dotnet test` when it may exceed the shell call's limit, as an **explicit background
 run** from the start (Claude Code's `run_in_background`, or the equivalent of another agent), with the

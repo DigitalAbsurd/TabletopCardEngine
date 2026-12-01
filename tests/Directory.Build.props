@@ -1,0 +1,15 @@
+﻿<Project>
+
+  <!-- Pick up the repository-wide settings; MSBuild stops at the nearest Directory.Build.props. -->
+  <Import Project="$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', $(MSBuildThisFileDirectory)..))" />
+
+  <PropertyGroup>
+    <!--
+      The test hosts run with server GC. MSTest runs one worker per logical processor, and with the
+      default workstation GC every collection stops all of them for a single GC thread, which made the
+      multi-hand rows several times slower. Concurrent GC stays at its default.
+    -->
+    <ServerGarbageCollection>true</ServerGarbageCollection>
+  </PropertyGroup>
+
+</Project>
