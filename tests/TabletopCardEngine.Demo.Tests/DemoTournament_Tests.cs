@@ -282,6 +282,7 @@ public sealed class DemoTournament_Tests
         // Assert - between hands, where a cash game offers all four: the menu is there, every item disabled
         component.FindAll(".seat-menu-trigger").Should().HaveCount(DemoGameDefaults.MaxPlayers);
         component.FindAll(".seat-menu-trigger")[0].ClickAndWait();
+        component.WaitForAssertion(() => component.FindAll(".seat-menu-item").Should().HaveCount(6));
         var items = component.FindAll(".seat-menu-item");
         items.Select(i => i.TextContent.Trim()).Should().Equal("Sit down", "Top up", "Rebuy", "Stand up", "Kick", "Cancel sit-down");
         items.Should().OnlyContain(i => i.ClassList.Contains("ant-dropdown-menu-item-disabled"));
@@ -307,8 +308,10 @@ public sealed class DemoTournament_Tests
         // Assert
         component.FindAll(".seat-menu-trigger").Should().HaveCount(DemoGameDefaults.MaxPlayers);
         component.FindAll(".seat-menu-trigger")[0].ClickAndWait();
-        component.FindAll(".seat-menu-item").Where(i => i.TextContent.Trim() is "Stand up" or "Kick")
-            .Should().OnlyContain(i => !i.ClassList.Contains("ant-dropdown-menu-item-disabled"));
+        component.WaitForAssertion(() => component.FindAll(".seat-menu-item").Should().HaveCount(6));
+        var offered = component.FindAll(".seat-menu-item").Where(i => i.TextContent.Trim() is "Stand up" or "Kick").ToList();
+        offered.Select(i => i.TextContent.Trim()).Should().BeEquivalentTo("Stand up", "Kick");
+        offered.Should().OnlyContain(i => !i.ClassList.Contains("ant-dropdown-menu-item-disabled"));
     }
 
     [TestMethod]
